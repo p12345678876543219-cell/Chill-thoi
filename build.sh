@@ -1,19 +1,35 @@
-name: Build GTok dylib
+#!/bin/bash
+set -euo pipefail
 
-on:
-  push:
-  workflow_dispatch:
+cd "$(dirname "$0")"
 
-jobs:
-  build:
-    runs-on: macos-14
-    steps:
-      - uses: actions/checkout@v4
+if [ ! -f Tweak.m ]; then
+  echo "LỖI: không tìm thấy Tweak.m ở thư mục gốc repo"
+  ls -la
+  exit 1
+fi
 
-      - name: Build dylib
-        run: bash build.sh
+mkdir -p build
+SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+echo "SDK: $SDK"
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: GTok-dylib
-          path: build/GTok.dylib
+xcrun --sdk iphoneos clang \
+  -arch arm64 \
+  -dynamiclib \
+  -fobjc-arc \
+  -O2 \
+  -miphoneos-version-min=14.0 \
+  -isysroot "$SDK" \
+  -framework UIKit \
+  -framework Foundation \
+  -framework AVFoundation \
+  -framework CoreMedia \
+  -framework QuartzCore \
+  -framework CoreGraphics \
+  -Wno-deprecated-declarations \
+  -install_name @rpath/GTok.dylib \
+  -o build/GTok.dylib \
+  Tweak.m
+
+echo "Build xong: build/GTok.dylib"
+ls -la build/
