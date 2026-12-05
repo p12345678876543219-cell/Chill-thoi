@@ -8,12 +8,18 @@ jobs:
   build:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Kiểm tra file trong repo
+        run: ls -la
 
       - name: Build dylib
         run: bash build.sh
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload dylib
+        uses: actions/upload-artifact@v4
         with:
           name: GTok-dylib
           path: build/GTok.dylib
+          if-no-files-found: error
