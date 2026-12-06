@@ -1,334 +1,465 @@
 #import <UIKit/UIKit.h>
-#import <AVFoundation/AVFoundation.h>
-#import <math.h>
+#import <Foundation/Foundation.h>
+#import <objc/runtime.h>
 
-#define VIDEO_FILE_NAME @"loop_video.mov"
+// Global UI references
+static UIButton *gFloatingMenuToggleBtn = nil;
+static UIView *gMainMenuView = nil;
+static UIView *gWASDContainerView = nil;
+static UIButton *gADSpamFloatingBtn = nil;
 
-static NSString *VideoPath(void) {
-    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-    return [docs stringByAppendingPathComponent:VIDEO_FILE_NAME];
-}
+// State flags
+static BOOL gIsMenuOpen = NO;
+static BOOL gIsWASDEnabled = NO;
+static BOOL gIsADSpamBtnVisible = NO;
+static BOOL gIsADSpamming = NO;
+static BOOL gSpamToggleAD = NO; // NO = 'A', YES = 'D'
 
-@interface TweakController : NSObject <UIDocumentPickerDelegate>
-@property (nonatomic, strong) UIView *floatButton;
-@property (nonatomic, strong) UIView *menu;
-@property (nonatomic, strong) UIView *infoBox;
-@property (nonatomic, strong) UIView *videoBox;
-@property (nonatomic, strong) UILabel *timeLabel;
-@property (nonatomic, strong) UILabel *batteryLabel;
-@property (nonatomic, strong) UISwitch *infoSwitch;
-@property (nonatomic, strong) UISwitch *videoSwitch;
-@property (nonatomic, strong) UISlider *sizeSlider;
-@property (nonatomic, strong) AVQueuePlayer *player;
-@property (nonatomic, strong) AVPlayerLooper *looper;
-@property (nonatomic, strong) AVPlayerLayer *playerLayer;
-@property (nonatomic, strong) NSTimer *timer;
-@property (nonatomic, strong) NSDateFormatter *formatter;
-@property (nonatomic, assign) CGFloat videoAspect;
-@property (nonatomic, assign) BOOL attached;
-+ (instancetype)shared;
-- (void)tryAttach;
-@end
+// High-frequency timer for no-delay A/D spam
+static dispatch_source_t gADSpamTimer = nil;
 
-@implementation TweakController
+// Icon URL provided by user
+static NSString *const kMenuIconURL = @"https://upload.wikimedia.org/wikipedia/commons/f/fb/Minecraft-creeper-face.jpg?utm_source=commons.wikimedia.org&utm_campaign=index&utm_content=original";
 
-+ (instancetype)shared {
-    static TweakController *s;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        s = [TweakController new];
-        s.videoAspect = 16.0 / 9.0;
-        s.formatter = [NSDateFormatter new];
-        s.formatter.dateFormat = @"HH:mm:ss";
-    });
-    return s;
-}
+#pragma mark - Helper: Get Active KeyWindow
 
-#pragma mark - Window helpers
-
-- (UIWindow *)keyWindow {
-    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
-        for (UIWindow *w in ((UIWindowScene *)scene).windows) {
-            if (w.isKeyWindow) return w;
+static UIWindow *GetActiveKeyWindow(void) {
+    UIWindow *foundWindow = nil;
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if (scene.activationState == UISceneActivationStateForegroundActive && [scene isKindOfClass:[UIWindowScene class]]) {
+                UIWindowScene *windowScene = (UIWindowScene *)scene;
+                for (UIWindow *window in windowScene.windows) {
+                    if (window.isKeyWindow) {
+                        return window;
+                    }
+                    if (!foundWindow && !window.hidden) {
+                        foundWindow = window;
+                    }
+                }
+            }
         }
     }
-    return nil;
+    if (!foundWindow) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        foundWindow = [UIApplication sharedApplication].keyWindow;
+        if (!foundWindow) {
+            foundWindow = [UIApplication sharedApplication].windows.firstObject;
+        }
+#pragma clang diagnostic pop
+    }
+    return foundWindow;
 }
 
-- (UIViewController *)topViewController {
-    UIViewController *vc = [self keyWindow].rootViewController;
-    while (vc.presentedViewController) vc = vc.presentedViewController;
-    return vc;
+#pragma mark - Helper: Hardware / UIKit Key Input Simulation (W, A, S, D)
+
+// KeyCode mapping (HID Usage Page 0x07)
+// W = 0x1A (26), A = 0x04 (4), S = 0x16 (22), D = 0x07 (7)
+static void SendKeyPressEvent(NSString *character, NSInteger hidKeyCode, BOOL isKeyDown) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIWindow *window = GetActiveKeyWindow();
+        if (!window) return;
+
+        // 1. If a UITextInput responder is focused, insert text on keyDown
+        if (isKeyDown) {
+            UIResponder *firstResponder = nil;
+            SEL currentFirstResponderSel = NSSelectorFromString(@"firstResponder");
+            if ([window respondsToSelector:currentFirstResponderSel]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+                firstResponder = [window performSelector:currentFirstResponderSel];
+#pragma clang diagnostic pop
+            }
+            if ([firstResponder conformsToProtocol:@protocol(UITextInput)]) {
+                [(id<UITextInput>)firstResponder insertText:character];
+            }
+        }
+
+        // 2. Dispatch UIPressesEvent / UIPress for game engines (Unity, Unreal, SDL, WebView, UIKit)
+        if (@available(iOS 13.4, *)) {
+            @try {
+                Class uiPressClass = NSClassFromString(@"UIPress");
+                Class uiKeyClass = NSClassFromString(@"UIKey");
+                if (uiPressClass && uiKeyClass) {
+                    id press = [[uiPressClass alloc] init];
+                    id key = [[uiKeyClass alloc] init];
+                    
+                    [key setValue:character forKey:@"_characters"];
+                    [key setValue:character forKey:@"_charactersIgnoringModifiers"];
+                    [key setValue:@(hidKeyCode) forKey:@"_keyCode"];
+                    
+                    [press setValue:key forKey:@"_key"];
+                    [press setValue:@(isKeyDown ? UIPressPhaseBegan : UIPressPhaseEnded) forKey:@"_phase"];
+                    [press setValue:@(1.0) forKey:@"_force"];
+                    [press setValue:@([[NSProcessInfo processInfo] systemUptime]) forKey:@"_timestamp"];
+                    [press setValue:window forKey:@"_window"];
+
+                    NSSet *pressesSet = [NSSet setWithObject:press];
+                    UIEvent *event = [[UIEvent alloc] init];
+                    
+                    UIResponder *target = window;
+                    SEL firstResponderSel = NSSelectorFromString(@"firstResponder");
+                    if ([window respondsToSelector:firstResponderSel]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+                        UIResponder *fr = [window performSelector:firstResponderSel];
+#pragma clang diagnostic pop
+                        if (fr) target = fr;
+                    }
+
+                    if (isKeyDown) {
+                        [target pressesBegan:pressesSet withEvent:(UIPressesEvent *)event];
+                    } else {
+                        [target pressesEnded:pressesSet withEvent:(UIPressesEvent *)event];
+                    }
+                }
+            } @catch (NSException *exception) {
+                // Fallback silently
+            }
+        }
+
+        // 3. Post NSNotification for custom bridges
+        [[NSNotificationCenter defaultCenter] postNotificationName:@"CustomDylibVirtualKeyEvent"
+                                                            object:nil
+                                                          userInfo:@{
+                                                              @"key": character,
+                                                              @"hidCode": @(hidKeyCode),
+                                                              @"isDown": @(isKeyDown)
+                                                          }];
+    });
 }
 
-- (UILabel *)labelWithFrame:(CGRect)f text:(NSString *)t size:(CGFloat)s bold:(BOOL)b {
-    UILabel *l = [[UILabel alloc] initWithFrame:f];
-    l.text = t;
-    l.textColor = UIColor.whiteColor;
-    l.font = b ? [UIFont boldSystemFontOfSize:s] : [UIFont systemFontOfSize:s];
-    return l;
+static void TriggerTapKey(NSString *character, NSInteger hidKeyCode) {
+    SendKeyPressEvent(character, hidKeyCode, YES);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        SendKeyPressEvent(character, hidKeyCode, NO);
+    });
 }
 
-- (void)makeDraggable:(UIView *)v {
-    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
-    [v addGestureRecognizer:pan];
+#pragma mark - Controller Object for UI Actions & Gestures
+
+@interface ModMenuController : NSObject
++ (instancetype)sharedInstance;
+- (void)setupUI;
+- (void)toggleMainMenu;
+- (void)handlePanGesture:(UIPanGestureRecognizer *)pan;
+- (void)onWASDSwitchChanged:(UISwitch *)sender;
+- (void)onADSpamBtnSwitchChanged:(UISwitch *)sender;
+- (void)toggleADSpamExecution;
+- (void)onVirtualKeyDown:(UIButton *)sender;
+- (void)onVirtualKeyUp:(UIButton *)sender;
+@end
+
+@implementation ModMenuController
+
++ (instancetype)sharedInstance {
+    static ModMenuController *instance = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        instance = [[ModMenuController alloc] init];
+    });
+    return instance;
 }
 
-- (void)handlePan:(UIPanGestureRecognizer *)g {
-    UIView *v = g.view;
-    CGPoint t = [g translationInView:v.superview];
-    v.center = CGPointMake(v.center.x + t.x, v.center.y + t.y);
-    [g setTranslation:CGPointZero inView:v.superview];
-}
-
-#pragma mark - Attach UI
-
-- (void)tryAttach {
-    if (self.attached) return;
-    UIWindow *win = [self keyWindow];
-    if (!win) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ [self tryAttach]; });
+- (void)setupUI {
+    UIWindow *window = GetActiveKeyWindow();
+    if (!window) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self setupUI];
+        });
         return;
     }
-    self.attached = YES;
-    [UIDevice currentDevice].batteryMonitoringEnabled = YES;
 
-    [self buildInfoBox:win];
-    [self buildVideoBox:win];
-    [self buildMenu:win];
-    [self buildFloatButton:win];   // add last so it stays on top
+    if (gFloatingMenuToggleBtn != nil) return;
 
-    self.timer = [NSTimer scheduledTimerWithTimeInterval:1.0 target:self
-                                                selector:@selector(tick) userInfo:nil repeats:YES];
-    [self tick];
-}
+    CGRect screenBounds = window.bounds;
 
-- (void)buildFloatButton:(UIWindow *)win {
-    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
-    b.frame = CGRectMake(win.bounds.size.width - 66, 110, 50, 50);
-    b.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.6];
-    b.layer.cornerRadius = 25;
-    [b setTitle:@"👾" forState:UIControlStateNormal];
-    b.titleLabel.font = [UIFont systemFontOfSize:26];
-    [b addTarget:self action:@selector(toggleMenu) forControlEvents:UIControlEventTouchUpInside];
-    [self makeDraggable:b];
-    [win addSubview:b];
-    self.floatButton = b;
-}
+    // 1. Floating Menu Toggle Button (Creeper Icon URL)
+    gFloatingMenuToggleBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+    gFloatingMenuToggleBtn.frame = CGRectMake(20, 100, 52, 52);
+    gFloatingMenuToggleBtn.layer.cornerRadius = 26.0;
+    gFloatingMenuToggleBtn.clipsToBounds = YES;
+    gFloatingMenuToggleBtn.layer.borderWidth = 2.0;
+    gFloatingMenuToggleBtn.layer.borderColor = [UIColor colorWithRed:0.2 green:0.85 blue:0.3 alpha:1.0].CGColor;
+    gFloatingMenuToggleBtn.backgroundColor = [UIColor colorWithWhite:0.1 alpha:0.9];
+    [gFloatingMenuToggleBtn setTitle:@"MENU" forState:UIControlStateNormal];
+    gFloatingMenuToggleBtn.titleLabel.font = [UIFont boldSystemFontOfSize:11];
+    [gFloatingMenuToggleBtn addTarget:self action:@selector(toggleMainMenu) forControlEvents:UIControlEventTouchUpInside];
 
-- (void)buildMenu:(UIWindow *)win {
-    CGFloat W = 270, H = 250;
-    UIView *m = [[UIView alloc] initWithFrame:CGRectMake(win.bounds.size.width - W - 16, 180, W, H)];
-    m.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.96];
-    m.layer.cornerRadius = 16;
-    m.hidden = YES;
+    UIPanGestureRecognizer *menuBtnPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePanGesture:)];
+    [gFloatingMenuToggleBtn addGestureRecognizer:menuBtnPan];
+    [window addSubview:gFloatingMenuToggleBtn];
 
-    [m addSubview:[self labelWithFrame:CGRectMake(16, 12, W - 32, 22) text:@"👾 Menu" size:16 bold:YES]];
-
-    // Row 1: clock & battery
-    [m addSubview:[self labelWithFrame:CGRectMake(16, 52, 180, 22) text:@"Đồng hồ & pin" size:14 bold:NO]];
-    self.infoSwitch = [UISwitch new];
-    self.infoSwitch.frame = CGRectMake(W - 16 - 51, 46, 51, 31);
-    [self.infoSwitch addTarget:self action:@selector(infoSwitchChanged:) forControlEvents:UIControlEventValueChanged];
-    [m addSubview:self.infoSwitch];
-
-    // Row 2: looping video
-    [m addSubview:[self labelWithFrame:CGRectMake(16, 90, 180, 22) text:@"Video vòng lặp" size:14 bold:NO]];
-    self.videoSwitch = [UISwitch new];
-    self.videoSwitch.frame = CGRectMake(W - 16 - 51, 84, 51, 31);
-    [self.videoSwitch addTarget:self action:@selector(videoSwitchChanged:) forControlEvents:UIControlEventValueChanged];
-    [m addSubview:self.videoSwitch];
-
-    // Row 3: size slider
-    [m addSubview:[self labelWithFrame:CGRectMake(16, 128, 200, 22) text:@"Kích thước video" size:14 bold:NO]];
-    self.sizeSlider = [[UISlider alloc] initWithFrame:CGRectMake(16, 156, W - 32, 30)];
-    self.sizeSlider.minimumValue = 60;
-    self.sizeSlider.maximumValue = 260;
-    self.sizeSlider.value = 150;
-    [self.sizeSlider addTarget:self action:@selector(sizeChanged) forControlEvents:UIControlEventValueChanged];
-    [m addSubview:self.sizeSlider];
-
-    // Row 4: pick video file
-    UIButton *pick = [UIButton buttonWithType:UIButtonTypeSystem];
-    pick.frame = CGRectMake(16, 200, W - 32, 34);
-    pick.backgroundColor = [UIColor colorWithWhite:0.2 alpha:1];
-    pick.layer.cornerRadius = 8;
-    [pick setTitle:@"Chọn video từ Files" forState:UIControlStateNormal];
-    [pick setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    [pick addTarget:self action:@selector(pickVideo) forControlEvents:UIControlEventTouchUpInside];
-    [m addSubview:pick];
-
-    [win addSubview:m];
-    self.menu = m;
-}
-
-- (void)buildInfoBox:(UIWindow *)win {
-    UIView *box = [[UIView alloc] initWithFrame:CGRectMake(20, 60, 130, 56)];
-    box.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.55];
-    box.layer.cornerRadius = 12;
-    box.hidden = YES;
-
-    self.timeLabel = [self labelWithFrame:CGRectMake(0, 6, 130, 26) text:@"--:--:--" size:20 bold:YES];
-    self.timeLabel.font = [UIFont monospacedDigitSystemFontOfSize:20 weight:UIFontWeightBold];
-    self.timeLabel.textAlignment = NSTextAlignmentCenter;
-
-    self.batteryLabel = [self labelWithFrame:CGRectMake(0, 32, 130, 18) text:@"" size:12 bold:NO];
-    self.batteryLabel.textAlignment = NSTextAlignmentCenter;
-
-    [box addSubview:self.timeLabel];
-    [box addSubview:self.batteryLabel];
-    [self makeDraggable:box];
-    [win addSubview:box];
-    self.infoBox = box;
-}
-
-- (void)buildVideoBox:(UIWindow *)win {
-    UIView *box = [[UIView alloc] initWithFrame:CGRectMake(20, 140, 150, 150 * self.videoAspect)];
-    box.backgroundColor = UIColor.blackColor;
-    box.layer.cornerRadius = 14;
-    box.layer.masksToBounds = YES;
-    box.layer.borderWidth = 1.5;
-    box.layer.borderColor = UIColor.whiteColor.CGColor;
-    box.hidden = YES;
-    [self makeDraggable:box];
-    [win addSubview:box];
-    self.videoBox = box;
-}
-
-#pragma mark - Actions
-
-- (void)toggleMenu {
-    self.menu.hidden = !self.menu.hidden;
-}
-
-- (void)infoSwitchChanged:(UISwitch *)s {
-    self.infoBox.hidden = !s.on;
-}
-
-- (void)videoSwitchChanged:(UISwitch *)s {
-    if (!s.on) {
-        [self stopVideo];
-        return;
-    }
-    if (![[NSFileManager defaultManager] fileExistsAtPath:VideoPath()]) {
-        s.on = NO;
-        [self pickVideo];
-        return;
-    }
-    [self startVideo];
-}
-
-- (void)sizeChanged {
-    [self resizeVideo];
-}
-
-- (void)pickVideo {
-    UIDocumentPickerViewController *p =
-        [[UIDocumentPickerViewController alloc] initWithDocumentTypes:@[@"public.movie"]
-                                                               inMode:UIDocumentPickerModeImport];
-    p.delegate = self;
-    [[self topViewController] presentViewController:p animated:YES completion:nil];
-}
-
-#pragma mark - UIDocumentPickerDelegate
-
-- (void)documentPicker:(UIDocumentPickerViewController *)controller
-didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
-    NSURL *src = urls.firstObject;
-    if (!src) return;
-
-    BOOL scoped = [src startAccessingSecurityScopedResource];
-    NSFileManager *fm = NSFileManager.defaultManager;
-    NSURL *dst = [NSURL fileURLWithPath:VideoPath()];
-    [fm removeItemAtURL:dst error:nil];
-
-    NSError *err = nil;
-    [fm copyItemAtURL:src toURL:dst error:&err];
-    if (scoped) [src stopAccessingSecurityScopedResource];
-
-    if (err) {
-        NSLog(@"[GTok] Copy video failed: %@", err);
-        return;
-    }
-    self.videoSwitch.on = YES;
-    [self startVideo];
-}
-
-#pragma mark - Video
-
-- (void)startVideo {
-    [self stopVideo];
-
-    NSURL *url = [NSURL fileURLWithPath:VideoPath()];
-    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
-    AVPlayerItem *item = [AVPlayerItem playerItemWithAsset:asset];
-
-    AVAssetTrack *track = [[asset tracksWithMediaType:AVMediaTypeVideo] firstObject];
-    if (track && track.naturalSize.width > 0) {
-        CGSize s = CGSizeApplyAffineTransform(track.naturalSize, track.preferredTransform);
-        self.videoAspect = fabs(s.height) / fabs(s.width);
+    // Async load Creeper icon from URL
+    NSURL *url = [NSURL URLWithString:kMenuIconURL];
+    if (url) {
+        NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+            if (data && !error) {
+                UIImage *img = [UIImage imageWithData:data];
+                if (img) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [gFloatingMenuToggleBtn setImage:img forState:UIControlStateNormal];
+                        [gFloatingMenuToggleBtn setTitle:@"" forState:UIControlStateNormal];
+                        gFloatingMenuToggleBtn.imageView.contentMode = UIViewContentModeScaleAspectFill;
+                    });
+                }
+            }
+        }];
+        [task resume];
     }
 
-    self.player = [AVQueuePlayer queuePlayerWithItems:@[]];
-    self.player.muted = YES;
-    self.looper = [AVPlayerLooper playerLooperWithPlayer:self.player templateItem:item];
+    // 2. Main Menu Panel
+    CGFloat menuW = 280;
+    CGFloat menuH = 190;
+    gMainMenuView = [[UIView alloc] initWithFrame:CGRectMake((screenBounds.size.width - menuW) / 2.0,
+                                                             (screenBounds.size.height - menuH) / 2.0,
+                                                             menuW, menuH)];
+    gMainMenuView.backgroundColor = [UIColor colorWithRed:0.09 green:0.10 blue:0.12 alpha:0.94];
+    gMainMenuView.layer.cornerRadius = 16.0;
+    gMainMenuView.layer.borderWidth = 1.5;
+    gMainMenuView.layer.borderColor = [UIColor colorWithRed:0.25 green:0.85 blue:0.35 alpha:0.85].CGColor;
+    gMainMenuView.hidden = YES;
 
-    self.playerLayer = [AVPlayerLayer playerLayerWithPlayer:self.player];
-    self.playerLayer.videoGravity = AVLayerVideoGravityResizeAspectFill;
-    [self.videoBox.layer addSublayer:self.playerLayer];
+    UIPanGestureRecognizer *menuPanelPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePanGesture:)];
+    [gMainMenuView addGestureRecognizer:menuPanelPan];
 
-    self.videoBox.hidden = NO;
-    [self resizeVideo];
-    [self.player play];
+    UILabel *titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 12, menuW - 60, 28)];
+    titleLabel.text = @"MOD MENU CONTROL";
+    titleLabel.textColor = [UIColor colorWithRed:0.3 green:0.95 blue:0.4 alpha:1.0];
+    titleLabel.font = [UIFont boldSystemFontOfSize:15];
+    [gMainMenuView addSubview:titleLabel];
+
+    UIButton *closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    closeBtn.frame = CGRectMake(menuW - 42, 10, 30, 30);
+    [closeBtn setTitle:@"✕" forState:UIControlStateNormal];
+    [closeBtn setTitleColor:[UIColor lightGrayColor] forState:UIControlStateNormal];
+    closeBtn.titleLabel.font = [UIFont boldSystemFontOfSize:16];
+    [closeBtn addTarget:self action:@selector(toggleMainMenu) forControlEvents:UIControlEventTouchUpInside];
+    [gMainMenuView addSubview:closeBtn];
+
+    UIView *divider = [[UIView alloc] initWithFrame:CGRectMake(12, 46, menuW - 24, 1)];
+    divider.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.15];
+    [gMainMenuView addSubview:divider];
+
+    // Row 1: Toggle 4 WASD Buttons
+    UILabel *wasdLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 62, 185, 36)];
+    wasdLabel.text = @"Tạo 4 nút W A S D";
+    wasdLabel.textColor = [UIColor whiteColor];
+    wasdLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
+    [gMainMenuView addSubview:wasdLabel];
+
+    UISwitch *wasdSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(menuW - 68, 64, 51, 31)];
+    wasdSwitch.onTintColor = [UIColor colorWithRed:0.2 green:0.85 blue:0.35 alpha:1.0];
+    [wasdSwitch addTarget:self action:@selector(onWASDSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+    [gMainMenuView addSubview:wasdSwitch];
+
+    // Row 2: Toggle Floating A/D Spam Button
+    UILabel *spamLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 118, 185, 44)];
+    spamLabel.text = @"Nút spam A/D liên tục\n(Di chuyển được - No delay)";
+    spamLabel.numberOfLines = 2;
+    spamLabel.textColor = [UIColor whiteColor];
+    spamLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    [gMainMenuView addSubview:spamLabel];
+
+    UISwitch *spamBtnSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(menuW - 68, 124, 51, 31)];
+    spamBtnSwitch.onTintColor = [UIColor colorWithRed:0.2 green:0.85 blue:0.35 alpha:1.0];
+    [spamBtnSwitch addTarget:self action:@selector(onADSpamBtnSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+    [gMainMenuView addSubview:spamBtnSwitch];
+
+    [window addSubview:gMainMenuView];
+
+    // 3. Build 4 WASD Buttons Container
+    [self buildWASDClusterInWindow:window];
+
+    // 4. Build Draggable A/D Spam Toggle Button
+    [self buildADSpamFloatingButtonInWindow:window];
 }
 
-- (void)stopVideo {
-    [self.player pause];
-    [self.playerLayer removeFromSuperlayer];
-    self.playerLayer = nil;
-    self.looper = nil;
-    self.player = nil;
-    self.videoBox.hidden = YES;
+- (void)buildWASDClusterInWindow:(UIWindow *)window {
+    CGFloat btnSize = 54.0;
+    CGFloat gap = 6.0;
+    CGFloat containerW = btnSize * 3 + gap * 2;
+    CGFloat containerH = btnSize * 2 + gap + 24;
+
+    gWASDContainerView = [[UIView alloc] initWithFrame:CGRectMake(30, window.bounds.size.height - containerH - 40, containerW, containerH)];
+    gWASDContainerView.backgroundColor = [UIColor clearColor];
+    gWASDContainerView.hidden = YES;
+
+    UILabel *dragHandle = [[UILabel alloc] initWithFrame:CGRectMake(btnSize + gap, 0, btnSize, 20)];
+    dragHandle.text = @"⠿ WASD";
+    dragHandle.textAlignment = NSTextAlignmentCenter;
+    dragHandle.font = [UIFont boldSystemFontOfSize:10];
+    dragHandle.textColor = [UIColor colorWithWhite:1.0 alpha:0.8];
+    dragHandle.backgroundColor = [UIColor colorWithWhite:0.1 alpha:0.6];
+    dragHandle.layer.cornerRadius = 6;
+    dragHandle.clipsToBounds = YES;
+    [gWASDContainerView addSubview:dragHandle];
+
+    UIPanGestureRecognizer *wasdPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePanGesture:)];
+    [gWASDContainerView addGestureRecognizer:wasdPan];
+
+    NSArray *keys = @[
+        @{@"title": @"W", @"tag": @1, @"x": @(btnSize + gap),       @"y": @(24.0)},
+        @{@"title": @"A", @"tag": @2, @"x": @(0.0),                 @"y": @(24.0 + btnSize + gap)},
+        @{@"title": @"S", @"tag": @3, @"x": @(btnSize + gap),       @"y": @(24.0 + btnSize + gap)},
+        @{@"title": @"D", @"tag": @4, @"x": @((btnSize + gap) * 2), @"y": @(24.0 + btnSize + gap)}
+    ];
+
+    for (NSDictionary *info in keys) {
+        UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
+        btn.frame = CGRectMake([info[@"x"] floatValue], [info[@"y"] floatValue], btnSize, btnSize);
+        btn.tag = [info[@"tag"] integerValue];
+        [btn setTitle:info[@"title"] forState:UIControlStateNormal];
+        btn.titleLabel.font = [UIFont boldSystemFontOfSize:20];
+        [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        btn.backgroundColor = [UIColor colorWithWhite:0.12 alpha:0.75];
+        btn.layer.cornerRadius = 12.0;
+        btn.layer.borderWidth = 1.5;
+        btn.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.45].CGColor;
+
+        [btn addTarget:self action:@selector(onVirtualKeyDown:) forControlEvents:UIControlEventTouchDown];
+        [btn addTarget:self action:@selector(onVirtualKeyUp:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+
+        [gWASDContainerView addSubview:btn];
+    }
+
+    [window addSubview:gWASDContainerView];
 }
 
-- (void)resizeVideo {
-    CGFloat w = self.sizeSlider.value;
-    CGFloat h = w * self.videoAspect;
+- (void)buildADSpamFloatingButtonInWindow:(UIWindow *)window {
+    gADSpamFloatingBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+    gADSpamFloatingBtn.frame = CGRectMake(window.bounds.size.width - 110, 120, 84, 44);
+    gADSpamFloatingBtn.backgroundColor = [UIColor colorWithRed:0.15 green:0.15 blue:0.18 alpha:0.88];
+    gADSpamFloatingBtn.layer.cornerRadius = 22.0;
+    gADSpamFloatingBtn.layer.borderWidth = 2.0;
+    gADSpamFloatingBtn.layer.borderColor = [UIColor systemRedColor].CGColor;
+    [gADSpamFloatingBtn setTitle:@"A/D: OFF" forState:UIControlStateNormal];
+    [gADSpamFloatingBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    gADSpamFloatingBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+    gADSpamFloatingBtn.hidden = YES;
 
-    CGRect f = self.videoBox.frame;
-    f.size = CGSizeMake(w, h);
-    self.videoBox.frame = f;
+    [gADSpamFloatingBtn addTarget:self action:@selector(toggleADSpamExecution) forControlEvents:UIControlEventTouchUpInside];
 
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    self.playerLayer.frame = self.videoBox.bounds;
-    [CATransaction commit];
+    UIPanGestureRecognizer *spamPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePanGesture:)];
+    [gADSpamFloatingBtn addGestureRecognizer:spamPan];
+
+    [window addSubview:gADSpamFloatingBtn];
 }
 
-#pragma mark - Clock & battery
+#pragma mark - Actions & Logic
 
-- (void)tick {
-    self.timeLabel.text = [self.formatter stringFromDate:[NSDate date]];
+- (void)toggleMainMenu {
+    gIsMenuOpen = !gIsMenuOpen;
+    gMainMenuView.hidden = !gIsMenuOpen;
+    if (gIsMenuOpen) {
+        [gMainMenuView.superview bringSubviewToFront:gMainMenuView];
+    }
+}
 
-    UIDevice *d = UIDevice.currentDevice;
-    float level = d.batteryLevel;
-    BOOL charging = (d.batteryState == UIDeviceBatteryStateCharging ||
-                     d.batteryState == UIDeviceBatteryStateFull);
-    NSString *icon = charging ? @"⚡️" : @"🔋";
-    self.batteryLabel.text = (level < 0)
-        ? @"🔋 --"
-        : [NSString stringWithFormat:@"%@ %d%%", icon, (int)lroundf(level * 100)];
+- (void)handlePanGesture:(UIPanGestureRecognizer *)pan {
+    UIView *targetView = pan.view;
+    if (!targetView || !targetView.superview) return;
+
+    CGPoint translation = [pan translationInView:targetView.superview];
+    CGPoint newCenter = CGPointMake(targetView.center.x + translation.x, targetView.center.y + translation.y);
+
+    CGFloat halfW = targetView.bounds.size.width / 2.0;
+    CGFloat halfH = targetView.bounds.size.height / 2.0;
+    CGSize parentSize = targetView.superview.bounds.size;
+
+    newCenter.x = MAX(halfW, MIN(parentSize.width - halfW, newCenter.x));
+    newCenter.y = MAX(halfH, MIN(parentSize.height - halfH, newCenter.y));
+
+    targetView.center = newCenter;
+    [pan setTranslation:CGPointZero inView:targetView.superview];
+}
+
+- (void)onWASDSwitchChanged:(UISwitch *)sender {
+    gIsWASDEnabled = sender.isOn;
+    gWASDContainerView.hidden = !gIsWASDEnabled;
+    if (gIsWASDEnabled) {
+        [gWASDContainerView.superview bringSubviewToFront:gWASDContainerView];
+    }
+}
+
+- (void)onADSpamBtnSwitchChanged:(UISwitch *)sender {
+    gIsADSpamBtnVisible = sender.isOn;
+    gADSpamFloatingBtn.hidden = !gIsADSpamBtnVisible;
+
+    if (gIsADSpamBtnVisible) {
+        [gADSpamFloatingBtn.superview bringSubviewToFront:gADSpamFloatingBtn];
+    } else {
+        if (gIsADSpamming) {
+            [self toggleADSpamExecution];
+        }
+    }
+}
+
+- (void)toggleADSpamExecution {
+    gIsADSpamming = !gIsADSpamming;
+
+    if (gIsADSpamming) {
+        [gADSpamFloatingBtn setTitle:@"A/D: ON" forState:UIControlStateNormal];
+        gADSpamFloatingBtn.backgroundColor = [UIColor colorWithRed:0.12 green:0.65 blue:0.25 alpha:0.92];
+        gADSpamFloatingBtn.layer.borderColor = [UIColor greenColor].CGColor;
+
+        if (!gADSpamTimer) {
+            dispatch_queue_t queue = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0);
+            gADSpamTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+            dispatch_source_set_timer(gADSpamTimer, dispatch_time(DISPATCH_TIME_NOW, 0), 1 * NSEC_PER_MSEC, 0);
+            dispatch_source_set_event_handler(gADSpamTimer, ^{
+                if (!gIsADSpamming) return;
+                if (!gSpamToggleAD) {
+                    TriggerTapKey(@"a", 0x04);
+                } else {
+                    TriggerTapKey(@"d", 0x07);
+                }
+                gSpamToggleAD = !gSpamToggleAD;
+            });
+            dispatch_resume(gADSpamTimer);
+        }
+    } else {
+        [gADSpamFloatingBtn setTitle:@"A/D: OFF" forState:UIControlStateNormal];
+        gADSpamFloatingBtn.backgroundColor = [UIColor colorWithRed:0.15 green:0.15 blue:0.18 alpha:0.88];
+        gADSpamFloatingBtn.layer.borderColor = [UIColor systemRedColor].CGColor;
+
+        if (gADSpamTimer) {
+            dispatch_source_cancel(gADSpamTimer);
+            gADSpamTimer = nil;
+        }
+        SendKeyPressEvent(@"a", 0x04, NO);
+        SendKeyPressEvent(@"d", 0x07, NO);
+    }
+}
+
+- (void)onVirtualKeyDown:(UIButton *)sender {
+    sender.backgroundColor = [UIColor colorWithRed:0.2 green:0.8 blue:0.35 alpha:0.85];
+    switch (sender.tag) {
+        case 1: SendKeyPressEvent(@"w", 0x1A, YES); break;
+        case 2: SendKeyPressEvent(@"a", 0x04, YES); break;
+        case 3: SendKeyPressEvent(@"s", 0x16, YES); break;
+        case 4: SendKeyPressEvent(@"d", 0x07, YES); break;
+    }
+}
+
+- (void)onVirtualKeyUp:(UIButton *)sender {
+    sender.backgroundColor = [UIColor colorWithWhite:0.12 alpha:0.75];
+    switch (sender.tag) {
+        case 1: SendKeyPressEvent(@"w", 0x1A, NO); break;
+        case 2: SendKeyPressEvent(@"a", 0x04, NO); break;
+        case 3: SendKeyPressEvent(@"s", 0x16, NO); break;
+        case 4: SendKeyPressEvent(@"d", 0x07, NO); break;
+    }
 }
 
 @end
 
-#pragma mark - Entry point
+#pragma mark - Dylib Entry Constructor
 
 __attribute__((constructor))
-static void GTokInit(void) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [[TweakController shared] tryAttach];
+static void InitializeCreeperModDylib(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [[ModMenuController sharedInstance] setupUI];
     });
 }
